@@ -11,8 +11,31 @@ const icons={arrow:'M5 12h14m-6-6 6 6-6 6',external:'M6 18 18 6M6 6h12v12',searc
 Object.assign(icons,{pause:'M9 5v14M15 5v14',play:'m8 4 12 8-12 8V4Z',pen:'m5 19 2-6L18 2l4 4L11 17l-6 2ZM14 6l4 4M3 22h18',sun:'M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10ZM12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2'});
 const icon=(name,cls='')=>`<svg class="icon ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icons[name]||icons.spark}"/></svg>`;
 const arrow=()=>icon('external');
-const image=(src,alt,cls='',eager=false)=>`<img src="${escape(safeImage(src))}" alt="${escape(alt)}" class="${cls}" loading="${eager?'eager':'lazy'}" decoding="async">`;
-function safeImage(src){return /^(assets\/|uploads\/)/.test(src||'')||(hostedDemo&&/^data:image\/(png|jpeg|webp);base64,/.test(src||''))?src:'assets/expedition-hero.png';}
+const objectUrls=new Map();
+let shownUpload=()=>null;
+const IMAGE_FIELDS=new Set(['image','teamPhoto']);
+function dataUrlToBlob(value){
+  const comma=value.indexOf(',');
+  const mime=(value.slice(0,comma).match(/^data:(.*?)(?:;base64)?$/)||[])[1]||'image/png';
+  const binary=atob(value.slice(comma+1).replace(/\s/g,''));
+  const bytes=new Uint8Array(binary.length);
+  for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
+  return new Blob([bytes],{type:mime});
+}
+function displaySrc(src){
+  const value=String(src||'').trim();
+  if(!value)return 'assets/expedition-hero.png';
+  const path=value.startsWith('/uploads/')?value.slice(1):value;
+  if(path.startsWith('assets/'))return path;
+  if(path.startsWith('uploads/')){const local=shownUpload(path);if(local)return local;return hostedDemo?'assets/expedition-hero.png':path;}
+  if(/^data:image\/(?:png|jpe?g|webp);base64,/i.test(value)){
+    const cached=objectUrls.get(value);
+    if(cached)return cached;
+    try{const url=URL.createObjectURL(dataUrlToBlob(value));objectUrls.set(value,url);return url;}catch{return 'assets/expedition-hero.png';}
+  }
+  return 'assets/expedition-hero.png';
+}
+const image=(src,alt,cls='',eager=false)=>`<img src="${escape(displaySrc(src))}" alt="${escape(alt)}" class="${cls}" loading="${eager?'eager':'lazy'}" decoding="async">`;
 function tag(text,cls=''){return `<span class="tag ${cls}">${escape(text)}</span>`;}
 function kicker(text){return `<span class="eyebrow">${text}</span>`;}
 let state,member=null,inbox=[],world=null,adminTab='overview',requestId=0,toastTimer;
@@ -20,7 +43,21 @@ let filter='All',query='';
 function toast(text){const box=document.querySelector('#toast');box.textContent=text;box.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>box.classList.remove('show'),4200);}
 async function api(path,method='GET',data){if(hostedDemo)return (await import('./demo-api.js')).demoApi(path,method,data);const r=await fetch(path,{method,headers:data?{'Content-Type':'application/json'}:{},body:data?JSON.stringify(data):undefined});let result;try{result=await r.json();}catch{throw Error('The field office returned an unreadable response.');}if(!r.ok)throw Error(result.error||'This request could not be completed.');return result;}
 async function loadPublic(){state=await api('/api/content');}
-async function save(){state=await api('/api/admin/state','PUT',state);}
+async function persistDataImages(node,seen=new Set()){
+  if(!node||typeof node!=='object'||seen.has(node))return false;
+  seen.add(node);
+  let changed=false;
+  const entries=Array.isArray(node)?node.entries():Object.entries(node);
+  for(const [key,value] of entries){
+    if(!Array.isArray(node)&&IMAGE_FIELDS.has(key)&&typeof value==='string'&&value.startsWith('data:image/')){
+      const comma=value.indexOf(',');
+      const result=await api('/api/admin/upload','POST',{data:comma>=0?value.slice(comma+1):''});
+      node[key]=result.url;changed=true;
+    }else if(value&&typeof value==='object')changed=await persistDataImages(value,seen)||changed;
+  }
+  return changed;
+}
+async function save(){await persistDataImages(state);state=await api('/api/admin/state','PUT',state);}
 const published=key=>(state[key]||[]).filter(x=>x.published!==false&&!x.archived);
 function field(name,label,type='text',value='',required=false){return `<label>${label}<input name="${name}" type="${type}" value="${escape(value)}" ${required?'required':''} ${type==='number'?'step="any"':''}></label>`;}
 function select(name,label,options,value){return `<label>${label}<select name="${name}">${options.map(o=>`<option ${o===value?'selected':''}>${escape(o)}</option>`).join('')}</select></label>`;}
@@ -44,11 +81,11 @@ function officeContent(){
   return `${officeHead('THE LITTLE DETAILS','Workspace settings')}<form class="contact-form settings-form" id="settingsForm">${field('siteName','Site name','text',state.settings.siteName,true)}${field('email','Office email','email',state.settings.email,true)}${imageFields(state.settings.teamPhoto||'','teamPhoto')}${checkbox('showDemo','Show demo stories, events, team profiles and partners',state.settings.showDemo!==false)}<p class="form-error" role="alert"></p><button class="btn btn-primary">Save settings ${icon('check')}</button></form><div class="paper-card"><h3>Keep every chapter.</h3><p>${hostedDemo?'Explore the editing tools, export your demo collection, or reset this browser’s preview.':'Records and earlier versions stay in this workspace. Download a copy or import data from the previous browser-only prototype.'}</p><div class="hero-actions"><button class="btn btn-outline" data-action="export">Export collection ${icon('download')}</button>${hostedDemo?'<button class="text-button" data-action="reset-demo">Reset demo collection</button>':'<button class="text-button" data-action="import-legacy">Import previous browser data</button>'}</div><p class="source-note">${hostedDemo?'This is a front-end demo. Submissions stay in this browser; no email is sent.':'Mail is stored locally. SMTP delivery can be configured in the server environment when you’re ready.'}</p></div>`;
 }
 function modal(title,body,wide=false){document.querySelector('#dialog')?.remove();const dialog=document.createElement('dialog');dialog.id='dialog';dialog.setAttribute('aria-label',title);dialog.className='modal '+(wide?'wide':'');dialog.innerHTML=`<div class="modal-head"><div>${kicker('LONGEAR FIELD OFFICE')}<h2>${title}</h2></div><button class="icon-button" data-close aria-label="Close dialog">${icon('close')}</button></div>${body}`;document.body.append(dialog);dialog.showModal();dialog.querySelector('[data-close]').onclick=()=>dialog.close();dialog.addEventListener('click',e=>{if(e.target===dialog){const r=dialog.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dialog.close();}});dialog.addEventListener('close',()=>dialog.remove());return dialog;}
-function imageFields(src,name='image'){return `<div class="image-editor">${image(src,'Current illustration')}<div>${field(name,'Image path','text',src)}<label class="upload-button">${icon('plus')} Upload illustration<input id="imageUpload" type="file" accept="image/png,image/jpeg,image/webp"></label><small>PNG, JPEG or WebP · up to 5 MB</small></div></div>`;}
-async function bindImageUpload(root,name='image'){root.querySelector('#imageUpload')?.addEventListener('change',async e=>{const file=e.target.files[0];if(!file)return;try{if(file.size>5*1024*1024)throw Error('Choose an image smaller than 5 MB.');const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);reader.onerror=reject;reader.readAsDataURL(file);});const result=await api('/api/admin/upload','POST',{data});root.querySelector(`[name="${name}"]`).value=result.url;const preview=root.querySelector('.image-editor img');if(preview)preview.src=result.url;toast('Illustration added to your workspace.');}catch(err){toast(err.message);}});}
+function imageFields(src,name='image'){return `<div class="image-editor">${image(src,'Current illustration')}<div>${field(name,'Image path','text',src)}<label class="upload-button">${icon('plus')} Upload illustration<input id="imageUpload" data-image-field="${escape(name)}" type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"></label><small>PNG, JPEG or WebP · up to 5 MB</small></div></div>`;}
+async function bindImageUpload(root,name='image'){root.querySelector('#imageUpload')?.addEventListener('change',async e=>{const file=e.target.files[0];if(!file)return;const fieldName=e.target.dataset.imageField||name;try{if(/heic|heif/i.test(file.type||file.name||''))throw Error('This photo is in HEIC format. Export it as JPEG or PNG, then upload it again.');if(file.size>5*1024*1024)throw Error('Choose an image smaller than 5 MB.');const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result||'').split(',')[1]||'');reader.onerror=()=>reject(Error('This image could not be read. Try a PNG, JPEG or WebP file.'));reader.readAsDataURL(file);});const result=await api('/api/admin/upload','POST',{data});const input=root.querySelector(`[name="${CSS.escape(fieldName)}"]`);if(!input)throw Error('The illustration could not be attached to this form.');input.value=result.url;const preview=root.querySelector('.image-editor img');if(preview)preview.src=displaySrc(result.url);toast('Illustration added to your workspace.');}catch(err){toast(err.message);}});}
 function newId(prefix){return prefix+'-'+crypto.randomUUID().slice(0,8);}
-function editRecord(key,id){
-  const existing=id==='new'?null:state[key].find(x=>x.id===id);const s=existing?structuredClone(existing):{};
+async function editRecord(key,id){
+  const existing=id==='new'?null:state[key].find(x=>x.id===id);if(existing)await persistDataImages(existing);const s=existing?structuredClone(existing):{};
   const isSpecies=key==='species',isMember=key==='members',isTeam=key==='team';
   let fields='';
   if(isSpecies){fields=`<div class="editor-tabs"><button type="button" class="active" data-editor-view="profile">Species profile</button><button type="button" data-editor-view="diary">Diary entries <small>${s.diary?.length||0}</small></button></div><div data-editor-panel="profile">${imageFields(s.image||'assets/expedition-hero.png')}<div class="form-grid">${field('name','Species name','text',s.name,true)}${field('scientific','Scientific name','text',s.scientific,true)}${field('slug','URL slug','text',s.slug||'',false)}${field('family','Family','text',s.family)}${field('habitat','Habitat / region','text',s.habitat,true)}${select('biome','Biome',['Desert','Grassland','Rainforest','Taiga','Ocean','Wetland'],s.biome)}${field('latitude','Latitude (regional)','number',s.latitude??0,true)}${field('longitude','Longitude (regional)','number',s.longitude??0,true)}${field('size','Size','text',s.size)}${field('population','Population / source note','text',s.population)}${field('status','Conservation status (editor review)','text',s.status||'Needs review')}${field('location','Location label','text',s.location||s.habitat||'')}</div><label>Profile introduction<textarea name="summary" rows="3">${escape(s.summary||'')}</textarea></label>${field('factNote','Editorial source note','text',s.factNote||'Species facts awaiting editorial review.')}</div><div data-editor-panel="diary" hidden><div class="diary-editor-head"><p>Each entry is kept as its own chapter.</p><button type="button" class="btn btn-outline btn-small" id="addEntry">${icon('plus')}Add an entry</button></div><div id="entryEditors"></div></div>`;}
@@ -104,7 +141,7 @@ function bind(){
   app.querySelector('#speciesSearch')?.addEventListener('input',e=>{query=e.target.value;applyFilter();});
   app.querySelectorAll('[data-rsvp]').forEach(b=>b.onclick=()=>registration(b.dataset.rsvp));
   app.querySelectorAll('[data-tab]').forEach(b=>b.onclick=async()=>{adminTab=b.dataset.tab;await render(false);});
-  app.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>editRecord(b.dataset.edit,b.dataset.id));
+  app.querySelectorAll('[data-edit]').forEach(b=>b.onclick=async()=>{try{await editRecord(b.dataset.edit,b.dataset.id);}catch(err){toast(err.message);}});
   app.querySelectorAll('[data-message]').forEach(b=>b.onclick=async()=>{try{await api('/api/admin/inbox','PUT',{id:b.dataset.message,status:b.dataset.status});inbox=(await api('/api/admin/inbox')).messages;await render(false);toast('Dispatch updated.');}catch(e){toast(e.message);}});
   app.querySelector('#contactForm')?.addEventListener('submit',e=>submitDispatch(e));
   app.querySelector('#storySubmit')?.addEventListener('submit',e=>submitDispatch(e,{type:'Volunteer story'}));
@@ -141,7 +178,7 @@ async function render(scroll=true){
   setMenuOpen(false);
   document.title=`${{home:'Earth',species:'Species Diaries',events:'Events',volunteer:'Volunteer',team:'Our Team',about:'Our Story',partner:'Partner',contact:'Contact',admin:'Field Office'}[page]||'Off the trail'} — LongEar Diaries`;
   bind();
-  if(page==='home')world=mountGlobe(document.querySelector('#worldStage'),published('species'));
+  if(page==='home')world=mountGlobe(document.querySelector('#worldStage'),published('species').map(species=>({...species,image:species.image?displaySrc(species.image):''})));
   if(scroll){window.scrollTo({top:0,behavior:'instant'});document.querySelector('#main-content').focus({preventScroll:true});}
 }
 function setMenuOpen(open){
@@ -153,6 +190,7 @@ function setMenuOpen(open){
 document.querySelector('#menuToggle').addEventListener('click',()=>setMenuOpen(!document.querySelector('.main-nav').classList.contains('open')));
 window.addEventListener('hashchange',()=>render());
 window.addEventListener('keydown',e=>{if(e.key==='Escape')setMenuOpen(false);});
+if(hostedDemo){const demo=await import('./demo-api.js');shownUpload=demo.shownUpload;await demo.prepareUploads();}
 await render(false);
 
 document.querySelector('.skip-link').addEventListener('click',e=>{e.preventDefault();document.querySelector('#main-content').focus();});
