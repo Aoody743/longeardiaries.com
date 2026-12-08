@@ -23,6 +23,62 @@ const fail = (status, message) => json({ error: message }, status);
 
 // User-facing validation failures become 400 responses carrying the message.
 class RequestError extends Error {}
+// Storage failures keep a specific message instead of the generic 500 text.
+class StorageError extends Error {}
+
+const IMAGE_FIELDS = new Set(['image', 'teamPhoto']);
+
+function decodeBase64(data) {
+  try {
+    const binary = atob(String(data || '').replace(/\s/g, ''));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    throw new RequestError('Choose a PNG, JPEG or WebP image.');
+  }
+}
+
+function sniffImage(bytes) {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return { ext: 'png', mime: 'image/png' };
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) return { ext: 'jpg', mime: 'image/jpeg' };
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return { ext: 'webp', mime: 'image/webp' };
+  return null;
+}
+
+// Images are stored as bytes in KV. The content database keeps only the short path,
+// because a photo embedded in the collection row is larger than D1 will accept.
+async function saveImageBytes(env, raw) {
+  if (!env.UPLOADS) throw new StorageError('The illustration could not be stored. Please try again.');
+  if (raw.byteLength > 5 * 1024 * 1024) throw new RequestError('Please choose an image smaller than 5 MB.');
+  const kind = sniffImage(raw);
+  if (!kind) throw new RequestError('Choose a PNG, JPEG or WebP image. Photos from some phones need to be exported as JPEG first.');
+  const name = crypto.randomUUID().replaceAll('-', '') + '.' + kind.ext;
+  const bytes = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+  try {
+    await env.UPLOADS.put('uploads/' + name, bytes);
+  } catch (error) {
+    console.error('[LongEar] Upload store failed:', error && error.stack || error);
+    throw new StorageError('The illustration could not be stored. Please try again.');
+  }
+  return { url: 'uploads/' + name, mime: kind.mime };
+}
+
+async function storeEmbeddedImages(env, node, seen = new Set()) {
+  if (!node || typeof node !== 'object' || seen.has(node)) return;
+  seen.add(node);
+  if (Array.isArray(node)) {
+    for (const item of node) await storeEmbeddedImages(env, item, seen);
+    return;
+  }
+  for (const key of Object.keys(node)) {
+    const value = node[key];
+    if (IMAGE_FIELDS.has(key) && typeof value === 'string' && value.startsWith('data:image/')) {
+      const comma = value.indexOf(',');
+      node[key] = (await saveImageBytes(env, decodeBase64(comma >= 0 ? value.slice(comma + 1) : ''))).url;
+    } else if (value && typeof value === 'object') await storeEmbeddedImages(env, value, seen);
+  }
+}
 
 const hex = buffer => [...new Uint8Array(buffer)].map(b => b.toString(16).padStart(2, '0')).join('');
 
@@ -136,8 +192,8 @@ const sessionCookie = (token, maxAge) => `${COOKIE}=${token}; HttpOnly; Secure; 
 function sameOrigin(request) {
   const origin = request.headers.get('Origin');
   if (!origin) return true;
-  const target = new URL(request.url);
-  return origin === `${target.protocol}//${target.hostname}`;
+  // Compare full origins so local servers on :4173 / :8787 are accepted.
+  return origin === new URL(request.url).origin;
 }
 
 async function readBody(request) {
@@ -288,21 +344,30 @@ async function saveState(env, request, member) {
     }
     if (!payload.members.some(m => m.role === 'admin' && m.active !== false)) throw new RequestError('Keep at least one active administrator.');
   }
+  await storeEmbeddedImages(env, payload);
   await snapshot(env, 'before-save', old);
   payload.revision = (old.revision || 0) + 1;
   payload.updatedAt = now();
-  await saveCollection(env, 'content', payload);
+  try {
+    await saveCollection(env, 'content', payload);
+  } catch (error) {
+    console.error('[LongEar] Content save failed:', error && error.stack || error);
+    throw new StorageError('The collection could not be saved. Upload the illustration again, then save.');
+  }
   return json(adminView(payload));
 }
 
 async function serveUpload(env, path) {
   const key = decodeURIComponent(path.replace(/^\/uploads\//, ''));
-  if (!key || key.includes('..') || key.includes('/')) return fail(404, 'This image could not be found.');
-  const value = await env.UPLOADS.get(`uploads/${key}`);
-  if (!value) return fail(404, 'This image could not be found.');
-  const types = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' };
-  return new Response(await value.arrayBuffer(), {
-    headers: { 'Content-Type': types[key.split('.').pop()] || 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' },
+  if (!key || key.includes('..') || key.includes('/') || !env.UPLOADS) return fail(404, 'This image could not be found.');
+  // KV returns text by default, which corrupts image bytes and then crashes
+  // when the string is asked for an ArrayBuffer. Read the stored bytes directly.
+  const bytes = await env.UPLOADS.get(`uploads/${key}`, { type: 'arrayBuffer' });
+  if (!bytes) return fail(404, 'This image could not be found.');
+  const ext = key.split('.').pop().toLowerCase();
+  const types = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
+  return new Response(bytes, {
+    headers: { 'Content-Type': types[ext] || 'application/octet-stream', 'Cache-Control': 'public, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff' },
   });
 }
 
@@ -345,15 +410,8 @@ async function handle(request, env) {
       const member = await currentMember(request, env);
       if (!member) return fail(401, 'Please sign in to the field office.');
       const payload = await readBody(request);
-      const raw = Uint8Array.from(atob(String(payload.data || '')), c => c.charCodeAt(0));
-      if (raw.byteLength > 5 * 1024 * 1024) throw new RequestError('Please choose an image smaller than 5 MB.');
-      const head = raw.slice(0, 12);
-      const ascii = [...head].map(b => String.fromCharCode(b)).join('');
-      const ext = head[0] === 0x89 && head[1] === 0x50 ? 'png' : head[0] === 0xff && head[1] === 0xd8 ? 'jpg' : ascii.startsWith('RIFF') && ascii.slice(8, 12) === 'WEBP' ? 'webp' : null;
-      if (!ext) throw new RequestError('Choose a PNG, JPEG or WebP image.');
-      const name = crypto.randomUUID().replaceAll('-', '') + '.' + ext;
-      await env.UPLOADS.put(`uploads/${name}`, raw);
-      return json({ url: 'uploads/' + name }, 201);
+      const saved = await saveImageBytes(env, decodeBase64(payload.data || ''));
+      return json({ url: saved.url }, 201);
     }
     if (path === '/api/admin/import-legacy') {
       const member = await currentMember(request, env);
@@ -389,6 +447,7 @@ export default {
       if (error instanceof Response) return error;
       if (error && error.response instanceof Response) return error.response;
       if (error instanceof RequestError) return fail(400, error.message);
+      if (error instanceof StorageError) return fail(500, error.message);
       if (error instanceof SyntaxError) return fail(400, 'A JSON object is required.');
       console.error('[LongEar] Request failed:', error && error.stack || error);
       return fail(500, 'The server could not process this request. Please try again.');

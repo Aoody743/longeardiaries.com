@@ -3,7 +3,9 @@
 const STORE='longear-sites-demo-v1';
 const SESSION='longear-sites-demo-member';
 const collections=['species','stories','events','partners','team','members'];
+const IMAGE_FIELDS=new Set(['image','teamPhoto']);
 let databasePromise;
+const blobs=new Map();
 const copy=value=>structuredClone(value);
 const stamp=()=>new Date().toISOString();
 const id=prefix=>`${prefix}-${crypto.randomUUID()}`;
@@ -11,13 +13,89 @@ const digest=async value=>Array.from(new Uint8Array(await crypto.subtle.digest('
 
 function database(){
   if(!databasePromise)databasePromise=new Promise((resolve,reject)=>{
-    const request=indexedDB.open(STORE,1);
-    request.onupgradeneeded=()=>request.result.createObjectStore('records');
+    const request=indexedDB.open(STORE,2);
+    request.onupgradeneeded=()=>{
+      const db=request.result;
+      if(!db.objectStoreNames.contains('records'))db.createObjectStore('records');
+      if(!db.objectStoreNames.contains('uploads'))db.createObjectStore('uploads');
+    };
     request.onsuccess=()=>resolve(request.result);
     request.onerror=()=>reject(Error('Browser storage is unavailable. Allow site storage to explore this demo.'));
     request.onblocked=()=>reject(Error('Close other demo tabs and try again.'));
   });
   return databasePromise;
+}
+function decodeBase64(data){
+  try{
+    const binary=atob(String(data||'').replace(/\s/g,''));
+    const bytes=new Uint8Array(binary.length);
+    for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
+    return bytes;
+  }catch{throw Error('Choose a PNG, JPEG or WebP image.');}
+}
+function sniffImage(bytes){
+  if(bytes.length>=8&&bytes[0]===0x89&&bytes[1]===0x50&&bytes[2]===0x4e&&bytes[3]===0x47)return {ext:'png',mime:'image/png'};
+  if(bytes.length>=2&&bytes[0]===0xff&&bytes[1]===0xd8)return {ext:'jpg',mime:'image/jpeg'};
+  if(bytes.length>=12&&bytes[0]===0x52&&bytes[1]===0x49&&bytes[2]===0x46&&bytes[3]===0x46&&bytes[8]===0x57&&bytes[9]===0x45&&bytes[10]===0x42&&bytes[11]===0x50)return {ext:'webp',mime:'image/webp'};
+  return null;
+}
+function remember(key,bytes,mime){
+  const previous=blobs.get(key);
+  if(previous)URL.revokeObjectURL(previous);
+  const view=bytes instanceof ArrayBuffer?new Uint8Array(bytes):bytes;
+  blobs.set(key,URL.createObjectURL(new Blob([view],{type:mime})));
+}
+async function storeImage(bytes){
+  if(bytes.length>5*1024*1024)throw Error('Choose an image smaller than 5 MB.');
+  const kind=sniffImage(bytes);
+  if(!kind)throw Error('Choose a PNG, JPEG or WebP image. Photos from some phones need to be exported as JPEG first.');
+  const key=`uploads/${crypto.randomUUID().replaceAll('-','')}.${kind.ext}`;
+  const db=await database();
+  await new Promise((resolve,reject)=>{
+    const transaction=db.transaction('uploads','readwrite');
+    transaction.objectStore('uploads').put({mime:kind.mime,bytes},key);
+    transaction.oncomplete=()=>resolve();
+    transaction.onabort=transaction.onerror=()=>reject(Error('The illustration could not be saved in this browser. Free some site storage and try again.'));
+  });
+  remember(key,bytes,kind.mime);
+  return key;
+}
+async function externalizeImages(node,seen=new Set()){
+  if(!node||typeof node!=='object'||seen.has(node))return;
+  seen.add(node);
+  if(Array.isArray(node)){for(const item of node)await externalizeImages(item,seen);return;}
+  for(const key of Object.keys(node)){
+    const value=node[key];
+    if(IMAGE_FIELDS.has(key)&&typeof value==='string'&&value.startsWith('data:image/')){
+      const comma=value.indexOf(',');
+      node[key]=await storeImage(decodeBase64(comma>=0?value.slice(comma+1):''));
+    }else if(value&&typeof value==='object')await externalizeImages(value,seen);
+  }
+}
+async function clearUploads(){
+  const db=await database();
+  await new Promise((resolve,reject)=>{
+    const transaction=db.transaction('uploads','readwrite');
+    transaction.objectStore('uploads').clear();
+    transaction.oncomplete=()=>resolve();
+    transaction.onabort=transaction.onerror=()=>reject(transaction.error||Error('The demo illustrations could not be cleared.'));
+  });
+  for(const url of blobs.values())URL.revokeObjectURL(url);
+  blobs.clear();
+}
+export function shownUpload(url){return blobs.get(url)||null;}
+export async function prepareUploads(){
+  const db=await database();
+  await new Promise((resolve,reject)=>{
+    const request=db.transaction('uploads').objectStore('uploads').openCursor();
+    request.onerror=()=>reject(request.error||Error('Saved illustrations could not be opened.'));
+    request.onsuccess=()=>{
+      const cursor=request.result;
+      if(!cursor)return resolve();
+      remember(cursor.key,cursor.value?.bytes,cursor.value?.mime||'application/octet-stream');
+      cursor.continue();
+    };
+  });
 }
 async function read(){
   const db=await database();
@@ -92,11 +170,11 @@ export async function demoApi(path,method='GET',payload){
     value.messages.push(message);revise(value.content);await write(value,revision);return {ok:true,id:message.id,delivery:'demo'};
   }
   const member=requireMember(value);
-  if(path==='/api/demo/reset'&&method==='POST'){await write(await fresh());sessionStorage.setItem(SESSION,'demo-editor');return {ok:true};}
+  if(path==='/api/demo/reset'&&method==='POST'){await clearUploads();await write(await fresh());sessionStorage.setItem(SESSION,'demo-editor');return {ok:true};}
   if(path==='/api/admin/state'&&method==='GET')return adminView(value.content);
   if(path==='/api/admin/state'&&method==='PUT'){
     if(payload.revision!==revision)throw Error('The collection changed in another tab. Reload the office before saving again.');
-    const content=copy(payload);validate(content);
+    const content=copy(payload);await externalizeImages(content);validate(content);
     if(member.role!=='admin')content.members=value.content.members;
     else{
       const emails=new Set();
@@ -106,7 +184,7 @@ export async function demoApi(path,method='GET',payload){
         const prior=value.content.members.find(previous=>previous.id===account.id);
         if(account.password&&account.password.length<10)throw Error('Use at least 10 characters for a demo password.');
         account.passwordHash=account.password?await digest(account.password):prior?.passwordHash;
-        if(!account.passwordHash)throw Error('Set a password for the new demo account.');delete account.password;
+        if(!prior&&!account.passwordHash)throw Error('Set a password for the new demo account.');delete account.password;
       }
     }
     revise(content);value.content=content;await write(value,revision);return adminView(content);
@@ -116,11 +194,7 @@ export async function demoApi(path,method='GET',payload){
     const message=value.messages.find(message=>message.id===payload.id);if(!message)throw Error('This message could not be found.');message.status=payload.status==='handled'?'handled':'new';revise(value.content);await write(value,revision);return {ok:true};
   }
   if(path==='/api/admin/upload'&&method==='POST'){
-    const raw=atob(payload.data||'');
-    if(raw.length>5*1024*1024)throw Error('Choose an image smaller than 5 MB.');
-    const type=raw.startsWith('\x89PNG\r\n\x1a\n')?'png':raw.startsWith('\xff\xd8\xff')?'jpeg':raw.startsWith('RIFF')&&raw.slice(8,12)==='WEBP'?'webp':null;
-    if(!type)throw Error('Choose a PNG, JPEG or WebP image.');
-    return {url:`data:image/${type};base64,${payload.data}`};
+    return {url:await storeImage(decodeBase64(payload.data||''))};
   }
   throw Error('This action is unavailable in the front-end demo.');
 }
