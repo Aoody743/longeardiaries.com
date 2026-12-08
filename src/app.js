@@ -22,6 +22,13 @@ function dataUrlToBlob(value){
   for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
   return new Blob([bytes],{type:mime});
 }
+function allowedImagePath(value){
+  const image=String(value||'').trim();
+  if(!image)return true;
+  if(/^(assets\/|uploads\/)/.test(image))return true;
+  if(/^data:image\/(?:png|jpe?g|webp);base64,/i.test(image))return true;
+  return false;
+}
 function displaySrc(src){
   const value=String(src||'').trim();
   if(!value)return 'assets/expedition-hero.png';
@@ -33,6 +40,7 @@ function displaySrc(src){
     if(cached)return cached;
     try{const url=URL.createObjectURL(dataUrlToBlob(value));objectUrls.set(value,url);return url;}catch{return 'assets/expedition-hero.png';}
   }
+  // Reject computer paths like /Users/... so broken local files never become image URLs.
   return 'assets/expedition-hero.png';
 }
 const image=(src,alt,cls='',eager=false)=>`<img src="${escape(displaySrc(src))}" alt="${escape(alt)}" class="${cls}" loading="${eager?'eager':'lazy'}" decoding="async">`;
@@ -57,7 +65,16 @@ async function persistDataImages(node,seen=new Set()){
   }
   return changed;
 }
-async function save(){await persistDataImages(state);state=await api('/api/admin/state','PUT',state);}
+function assertImagePaths(node,seen=new Set()){
+  if(!node||typeof node!=='object'||seen.has(node))return;
+  seen.add(node);
+  if(Array.isArray(node)){for(const item of node)assertImagePaths(item,seen);return;}
+  for(const [key,value] of Object.entries(node)){
+    if(IMAGE_FIELDS.has(key)&&!allowedImagePath(value))throw Error('Use Upload illustration, or an assets/… / uploads/… image path. Computer file paths like /Users/… cannot be saved.');
+    if(value&&typeof value==='object')assertImagePaths(value,seen);
+  }
+}
+async function save(){await persistDataImages(state);assertImagePaths(state);state=await api('/api/admin/state','PUT',state);}
 const published=key=>(state[key]||[]).filter(x=>x.published!==false&&!x.archived);
 function field(name,label,type='text',value='',required=false){return `<label>${label}<input name="${name}" type="${type}" value="${escape(value)}" ${required?'required':''} ${type==='number'?'step="any"':''}></label>`;}
 function select(name,label,options,value){return `<label>${label}<select name="${name}">${options.map(o=>`<option ${o===value?'selected':''}>${escape(o)}</option>`).join('')}</select></label>`;}

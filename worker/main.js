@@ -28,6 +28,29 @@ class StorageError extends Error {}
 
 const IMAGE_FIELDS = new Set(['image', 'teamPhoto']);
 
+function allowedImagePath(value) {
+  const image = String(value || '').trim();
+  if (!image) return true;
+  if (/^(assets\/|uploads\/)/.test(image)) return true;
+  if (/^data:image\/(?:png|jpe?g|webp);base64,/i.test(image)) return true;
+  return false;
+}
+
+function assertImagePaths(node, seen = new Set()) {
+  if (!node || typeof node !== 'object' || seen.has(node)) return;
+  seen.add(node);
+  if (Array.isArray(node)) {
+    for (const item of node) assertImagePaths(item, seen);
+    return;
+  }
+  for (const [key, value] of Object.entries(node)) {
+    if (IMAGE_FIELDS.has(key) && !allowedImagePath(value)) {
+      throw new RequestError('Use Upload illustration, or an assets/… / uploads/… image path. Computer file paths like /Users/… cannot be saved.');
+    }
+    if (value && typeof value === 'object') assertImagePaths(value, seen);
+  }
+}
+
 function decodeBase64(data) {
   try {
     const binary = atob(String(data || '').replace(/\s/g, ''));
@@ -345,6 +368,7 @@ async function saveState(env, request, member) {
     if (!payload.members.some(m => m.role === 'admin' && m.active !== false)) throw new RequestError('Keep at least one active administrator.');
   }
   await storeEmbeddedImages(env, payload);
+  assertImagePaths(payload);
   await snapshot(env, 'before-save', old);
   payload.revision = (old.revision || 0) + 1;
   payload.updatedAt = now();
