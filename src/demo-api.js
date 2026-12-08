@@ -132,12 +132,29 @@ function publicView(content){
 function signedIn(value){return value.content.members.find(member=>member.id===sessionStorage.getItem(SESSION)&&member.active!==false);}
 function requireMember(value){const member=signedIn(value);if(!member)throw Error('Please sign in to the field office.');return member;}
 function revise(content){content.revision=(content.revision||0)+1;content.updatedAt=stamp();}
+function allowedImagePath(value){
+  const image=String(value||'').trim();
+  if(!image)return true;
+  if(/^(assets\/|uploads\/)/.test(image))return true;
+  if(/^data:image\/(?:png|jpe?g|webp);base64,/i.test(image))return true;
+  return false;
+}
+function assertImagePaths(node,seen=new Set()){
+  if(!node||typeof node!=='object'||seen.has(node))return;
+  seen.add(node);
+  if(Array.isArray(node)){for(const item of node)assertImagePaths(item,seen);return;}
+  for(const [key,value] of Object.entries(node)){
+    if(IMAGE_FIELDS.has(key)&&!allowedImagePath(value))throw Error('Use Upload illustration, or an assets/… / uploads/… image path. Computer file paths like /Users/… cannot be saved.');
+    if(value&&typeof value==='object')assertImagePaths(value,seen);
+  }
+}
 function validate(content){
   for(const key of collections){
     if(!Array.isArray(content[key])||content[key].length>500)throw Error('Please check the '+key+' collection.');
     const ids=content[key].map(record=>record.id);if(ids.some(value=>!value)||new Set(ids).size!==ids.length)throw Error('Records need unique IDs.');
   }
   if(!content.settings||typeof content.settings!=='object')throw Error('Site settings are missing.');
+  assertImagePaths(content);
   const slugs=new Set();
   for(const species of content.species){
     if(!/^[a-z0-9-]+$/.test(species.slug||'')||slugs.has(species.slug))throw Error('Species need unique lowercase URL slugs.');slugs.add(species.slug);
